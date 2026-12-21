@@ -1,0 +1,924 @@
+/**
+ * iCloud MCP server — Mail (IMAP/SMTP) + Calendar (CalDAV) for one iCloud
+ * account, packaged as a Home Assistant add-on.
+ *
+ * Transport: stateless streamable HTTP, POST /mcp, bearer-token auth.
+ * Credentials: Apple ID + app-specific password, read from the add-on options
+ * (/data/options.json) or environment variables. They never leave this host
+ * except to Apple's own servers.
+ */
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import express from "express";
+import { z } from "zod";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { ImapFlow } from "imapflow";
+import { simpleParser } from "mailparser";
+import nodemailer from "nodemailer";
+import { createDAVClient, type DAVCalendar } from "tsdav";
+
+// ---------------------------------------------------------------------------
+// Config
+// ---------------------------------------------------------------------------
+
+interface Config {
+  appleId: string;
+  appPassword: string;
+  bearerKey: string;
+  fromAddress: string;
+  port: number;
+}
+
+function loadConfig(): Config {
+  let options: Record<string, string> = {};
+  if (existsSync("/data/options.json")) {
+    options = JSON.parse(readFileSync("/data/options.json", "utf8"));
+  }
+  const get = (env: string, key: string) => process.env[env] || options[key] || "";
+  const cfg: Config = {
+    appleId: get("APPLE_ID", "apple_id"),
+    appPassword: get("APP_PASSWORD", "app_password"),
+    bearerKey: get("BEARER_KEY", "bearer_key"),
+    fromAddress: get("FROM_ADDRESS", "from_address"),
+    port: Number(process.env.PORT || 8765),
+  };
+  if (!cfg.fromAddress) cfg.fromAddress = cfg.appleId;
+  for (const [name, value] of [
+    ["apple_id", cfg.appleId],
+    ["app_password", cfg.appPassword],
+    ["bearer_key", cfg.bearerKey],
+  ] as const) {
+    if (!value) throw new Error(`Missing required option: ${name}`);
+  }
+  if (cfg.bearerKey.length < 32) {
+    throw new Error("bearer_key must be at least 32 characters (use: openssl rand -hex 32)");
+  }
+  return cfg;
+}
+
+const cfg = loadConfig();
+
+// ---------------------------------------------------------------------------
+// Idempotency: remember completed send/create calls so a retry after a
+// network hiccup does not send the email or create the event twice.
+// ---------------------------------------------------------------------------
+
+const IDEMPOTENCY_FILE = existsSync("/data") ? "/data/idempotency.json" : "./idempotency.json";
+type IdempotencyStore = Record<string, { result: string; at: string }>;
+
+function loadIdempotency(): IdempotencyStore {
+  try {
+    return JSON.parse(readFileSync(IDEMPOTENCY_FILE, "utf8"));
+  } catch {
+    return {};
+  }
+}
+
+async function idempotent(
+  key: string | undefined,
+  fn: () => Promise<string>,
+): Promise<string> {
+  if (!key) return fn();
+  const store = loadIdempotency();
+  if (store[key]) return store[key].result;
+  const result = await fn();
+  store[key] = { result, at: new Date().toISOString() };
+  // Keep the store bounded.
+  const keys = Object.keys(store);
+  if (keys.length > 500) {
+    for (const k of keys.slice(0, keys.length - 500)) delete store[k];
+  }
+  writeFileSync(IDEMPOTENCY_FILE, JSON.stringify(store));
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// Mail helpers (IMAP + SMTP)
+// ---------------------------------------------------------------------------
+
+async function withImap<T>(fn: (client: ImapFlow) => Promise<T>): Promise<T> {
+  const client = new ImapFlow({
+    host: "imap.mail.me.com",
+    port: 993,
+    secure: true,
+    auth: { user: cfg.appleId, pass: cfg.appPassword },
+    logger: false,
+  });
+  await client.connect();
+  try {
+    return await fn(client);
+  } finally {
+    await client.logout().catch(() => client.close());
+  }
+}
+
+/** Resolve a folder by name or special-use role (\Trash, \Archive, ...). */
+async function resolveFolder(client: ImapFlow, nameOrRole: string): Promise<string> {
+  const boxes = await client.list();
+  const byPath = boxes.find((b) => b.path.toLowerCase() === nameOrRole.toLowerCase());
+  if (byPath) return byPath.path;
+  const byRole = boxes.find((b) => b.specialUse === nameOrRole);
+  if (byRole) return byRole.path;
+  throw new Error(
+    `Folder not found: ${nameOrRole}. Available: ${boxes.map((b) => b.path).join(", ")}`,
+  );
+}
+
+function smtpTransport() {
+  return nodemailer.createTransport({
+    host: "smtp.mail.me.com",
+    port: 587,
+    secure: false,
+    requireTLS: true,
+    auth: { user: cfg.appleId, pass: cfg.appPassword },
+  });
+}
+
+interface MailSummary {
+  uid: number;
+  folder: string;
+  from: string;
+  to: string;
+  subject: string;
+  date: string;
+  seen: boolean;
+  flagged: boolean;
+  hasAttachments: boolean;
+}
+
+function summarize(folder: string, msg: any): MailSummary {
+  const addr = (list: any[] | undefined) =>
+    (list ?? []).map((a) => a.name ? `${a.name} <${a.address}>` : a.address).join(", ");
+  return {
+    uid: msg.uid,
+    folder,
+    from: addr(msg.envelope?.from),
+    to: addr(msg.envelope?.to),
+    subject: msg.envelope?.subject ?? "",
+    date: msg.envelope?.date ? new Date(msg.envelope.date).toISOString() : "",
+    seen: msg.flags?.has("\\Seen") ?? false,
+    flagged: msg.flags?.has("\\Flagged") ?? false,
+    hasAttachments: (msg.bodyStructure?.childNodes ?? []).some(
+      (n: any) => n.disposition === "attachment",
+    ),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Calendar helpers (CalDAV + minimal iCalendar handling)
+// ---------------------------------------------------------------------------
+
+async function davClient() {
+  return createDAVClient({
+    serverUrl: "https://caldav.icloud.com",
+    credentials: { username: cfg.appleId, password: cfg.appPassword },
+    authMethod: "Basic",
+    defaultAccountType: "caldav",
+  });
+}
+
+async function getCalendars(): Promise<DAVCalendar[]> {
+  const client = await davClient();
+  const calendars = await client.fetchCalendars();
+  return calendars.filter(
+    (c) => !c.components || c.components.includes("VEVENT"),
+  );
+}
+
+async function findCalendar(nameOrUrl: string): Promise<DAVCalendar> {
+  const calendars = await getCalendars();
+  const match =
+    calendars.find((c) => c.url === nameOrUrl) ??
+    calendars.find(
+      (c) => String(c.displayName ?? "").toLowerCase() === nameOrUrl.toLowerCase(),
+    );
+  if (!match) {
+    throw new Error(
+      `Calendar not found: ${nameOrUrl}. Available: ${calendars
+        .map((c) => c.displayName)
+        .join(", ")}`,
+    );
+  }
+  return match;
+}
+
+/** Unfold iCalendar lines and split into property name/params/value. */
+function parseIcs(ics: string): Map<string, { params: string; value: string }[]> {
+  const unfolded = ics.replace(/\r\n[ \t]/g, "").replace(/\n[ \t]/g, "");
+  const props = new Map<string, { params: string; value: string }[]>();
+  let inEvent = false;
+  for (const line of unfolded.split(/\r?\n/)) {
+    if (line === "BEGIN:VEVENT") { inEvent = true; continue; }
+    if (line === "END:VEVENT") break;
+    if (!inEvent) continue;
+    const colon = line.indexOf(":");
+    if (colon < 0) continue;
+    const [name, ...params] = line.slice(0, colon).split(";");
+    const entry = { params: params.join(";"), value: line.slice(colon + 1) };
+    const list = props.get(name.toUpperCase()) ?? [];
+    list.push(entry);
+    props.set(name.toUpperCase(), list);
+  }
+  return props;
+}
+
+function unescapeIcsText(value: string): string {
+  return value
+    .replace(/\\n/gi, "\n")
+    .replace(/\\,/g, ",")
+    .replace(/\\;/g, ";")
+    .replace(/\\\\/g, "\\");
+}
+
+function escapeIcsText(value: string): string {
+  return value
+    .replace(/\\/g, "\\\\")
+    .replace(/\n/g, "\\n")
+    .replace(/,/g, "\\,")
+    .replace(/;/g, "\\;");
+}
+
+/** Parse an iCalendar date/date-time value to a Date. TZID params are passed
+ *  through in the raw value; floating times are treated as local. */
+function parseIcsDate(value: string): { date: Date; allDay: boolean } {
+  const v = value.trim();
+  if (/^\d{8}$/.test(v)) {
+    return {
+      date: new Date(Date.UTC(+v.slice(0, 4), +v.slice(4, 6) - 1, +v.slice(6, 8))),
+      allDay: true,
+    };
+  }
+  const m = v.match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(Z)?$/);
+  if (!m) return { date: new Date(v), allDay: false };
+  const [, y, mo, d, h, mi, s, z] = m;
+  const date = z
+    ? new Date(Date.UTC(+y, +mo - 1, +d, +h, +mi, +s))
+    : new Date(+y, +mo - 1, +d, +h, +mi, +s);
+  return { date, allDay: false };
+}
+
+function formatIcsUtc(date: Date): string {
+  return date.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "");
+}
+
+interface CalEvent {
+  uid: string;
+  calendar: string;
+  title: string;
+  start: string;
+  end: string;
+  allDay: boolean;
+  location?: string;
+  notes?: string;
+  attendees: string[];
+  recurring: boolean;
+  url: string;
+}
+
+/** Expand the common RRULE shapes (DAILY/WEEKLY/MONTHLY/YEARLY with
+ *  INTERVAL, COUNT, UNTIL, weekly BYDAY) into occurrences inside a window. */
+function expandOccurrences(
+  start: Date,
+  end: Date,
+  rrule: string | undefined,
+  windowStart: Date,
+  windowEnd: Date,
+): { start: Date; end: Date }[] {
+  const duration = end.getTime() - start.getTime();
+  if (!rrule) {
+    return start < windowEnd && end > windowStart ? [{ start, end }] : [];
+  }
+  const rule: Record<string, string> = {};
+  for (const part of rrule.split(";")) {
+    const [k, v] = part.split("=");
+    if (k && v) rule[k.toUpperCase()] = v;
+  }
+  const freq = rule.FREQ;
+  const interval = Math.max(1, Number(rule.INTERVAL || 1));
+  const count = rule.COUNT ? Number(rule.COUNT) : Infinity;
+  const until = rule.UNTIL ? parseIcsDate(rule.UNTIL).date : null;
+  const byDay = rule.BYDAY?.split(",").map((d) => d.replace(/^[+-]?\d+/, ""));
+  const dayIndex: Record<string, number> = { SU: 0, MO: 1, TU: 2, WE: 3, TH: 4, FR: 5, SA: 6 };
+
+  const occurrences: { start: Date; end: Date }[] = [];
+  let produced = 0;
+  const cursor = new Date(start);
+  // Hard cap so a malformed rule cannot loop forever.
+  for (let guard = 0; guard < 5000; guard++) {
+    const candidates: Date[] = [];
+    if (freq === "WEEKLY" && byDay?.length) {
+      const weekStart = new Date(cursor);
+      weekStart.setDate(weekStart.getDate() - weekStart.getDay());
+      for (const d of byDay) {
+        const c = new Date(weekStart);
+        c.setDate(c.getDate() + dayIndex[d]);
+        c.setHours(start.getHours(), start.getMinutes(), start.getSeconds());
+        if (c >= start) candidates.push(c);
+      }
+      candidates.sort((a, b) => a.getTime() - b.getTime());
+    } else {
+      candidates.push(new Date(cursor));
+    }
+    let exhausted = false;
+    for (const c of candidates) {
+      if (produced >= count || (until && c > until)) { exhausted = true; break; }
+      produced++;
+      if (c >= windowEnd) { exhausted = true; break; }
+      const occEnd = new Date(c.getTime() + duration);
+      if (occEnd > windowStart) occurrences.push({ start: c, end: occEnd });
+    }
+    if (exhausted || cursor > windowEnd) break;
+    if (freq === "DAILY") cursor.setDate(cursor.getDate() + interval);
+    else if (freq === "WEEKLY") cursor.setDate(cursor.getDate() + 7 * interval);
+    else if (freq === "MONTHLY") cursor.setMonth(cursor.getMonth() + interval);
+    else if (freq === "YEARLY") cursor.setFullYear(cursor.getFullYear() + interval);
+    else break;
+  }
+  return occurrences;
+}
+
+// ---------------------------------------------------------------------------
+// MCP tools
+// ---------------------------------------------------------------------------
+
+const text = (value: unknown) => ({
+  content: [
+    {
+      type: "text" as const,
+      text: typeof value === "string" ? value : JSON.stringify(value, null, 2),
+    },
+  ],
+});
+
+function buildServer(): McpServer {
+  const server = new McpServer({ name: "icloud-mcp-ha", version: "0.1.0" });
+
+  // ----- Mail: read -----
+
+  server.registerTool(
+    "mail_folders",
+    { description: "List mail folders with message and unread counts." },
+    async () =>
+      withImap(async (client) => {
+        const boxes = await client.list();
+        const folders = [];
+        for (const box of boxes) {
+          const status = await client.status(box.path, { messages: true, unseen: true });
+          folders.push({
+            path: box.path,
+            specialUse: box.specialUse ?? null,
+            messages: status ? (status.messages ?? 0) : 0,
+            unseen: status ? (status.unseen ?? 0) : 0,
+          });
+        }
+        return text(folders);
+      }),
+  );
+
+  server.registerTool(
+    "mail_search",
+    {
+      description:
+        "Search a mail folder (default INBOX), newest first. Query matches subject, sender and body text. Returns summaries with UIDs; use mail_get for the full message.",
+      inputSchema: {
+        query: z.string().optional().describe("Free-text search; omit for most recent mail"),
+        folder: z.string().default("INBOX"),
+        unseen_only: z.boolean().default(false),
+        since: z.string().optional().describe("ISO date, only mail on/after this day"),
+        limit: z.number().int().min(1).max(100).default(20),
+      },
+    },
+    async ({ query, folder, unseen_only, since, limit }) =>
+      withImap(async (client) => {
+        const path = await resolveFolder(client, folder);
+        const lock = await client.getMailboxLock(path);
+        try {
+          const criteria: Record<string, unknown> = {};
+          if (query) criteria.or = [{ subject: query }, { from: query }, { body: query }];
+          if (unseen_only) criteria.seen = false;
+          if (since) criteria.since = new Date(since);
+          const uids = (await client.search(criteria as any, { uid: true })) || [];
+          const selected = uids.slice(-limit).reverse();
+          const results: MailSummary[] = [];
+          if (selected.length) {
+            for await (const msg of client.fetch(
+              selected.join(","),
+              { uid: true, envelope: true, flags: true, bodyStructure: true },
+              { uid: true },
+            )) {
+              results.push(summarize(path, msg));
+            }
+          }
+          results.sort((a, b) => b.date.localeCompare(a.date));
+          return text(results);
+        } finally {
+          lock.release();
+        }
+      }),
+  );
+
+  server.registerTool(
+    "mail_get",
+    {
+      description: "Fetch one full message by folder + UID, including body text and attachment list.",
+      inputSchema: {
+        uid: z.number().int(),
+        folder: z.string().default("INBOX"),
+        mark_seen: z.boolean().default(false),
+      },
+    },
+    async ({ uid, folder, mark_seen }) =>
+      withImap(async (client) => {
+        const path = await resolveFolder(client, folder);
+        const lock = await client.getMailboxLock(path);
+        try {
+          const msg = await client.fetchOne(
+            String(uid),
+            { uid: true, source: true, flags: true },
+            { uid: true },
+          );
+          if (!msg || !msg.source) throw new Error(`Message ${uid} not found in ${path}`);
+          const parsed = await simpleParser(msg.source);
+          if (mark_seen) {
+            await client.messageFlagsAdd(String(uid), ["\\Seen"], { uid: true });
+          }
+          return text({
+            uid,
+            folder: path,
+            from: parsed.from?.text ?? "",
+            to: parsed.to && !Array.isArray(parsed.to) ? parsed.to.text : "",
+            cc: parsed.cc && !Array.isArray(parsed.cc) ? parsed.cc.text : "",
+            subject: parsed.subject ?? "",
+            date: parsed.date?.toISOString() ?? "",
+            messageId: parsed.messageId ?? "",
+            text: parsed.text ?? "",
+            attachments: parsed.attachments.map((a) => ({
+              filename: a.filename ?? "",
+              contentType: a.contentType,
+              size: a.size,
+            })),
+          });
+        } finally {
+          lock.release();
+        }
+      }),
+  );
+
+  // ----- Mail: write -----
+
+  const moveSchema = {
+    uids: z.array(z.number().int()).min(1),
+    folder: z.string().default("INBOX").describe("Folder the UIDs belong to"),
+  };
+
+  async function moveMessages(uids: number[], from: string, destination: string) {
+    return withImap(async (client) => {
+      const fromPath = await resolveFolder(client, from);
+      const toPath = await resolveFolder(client, destination);
+      const lock = await client.getMailboxLock(fromPath);
+      try {
+        await client.messageMove(uids.join(","), toPath, { uid: true });
+        return text(`Moved ${uids.length} message(s) from ${fromPath} to ${toPath}.`);
+      } finally {
+        lock.release();
+      }
+    });
+  }
+
+  server.registerTool(
+    "mail_move",
+    {
+      description: "Move messages to another folder (by name, e.g. 'Archive' or a custom folder).",
+      inputSchema: { ...moveSchema, destination: z.string() },
+    },
+    async ({ uids, folder, destination }) => moveMessages(uids, folder, destination),
+  );
+
+  server.registerTool(
+    "mail_archive",
+    { description: "Archive messages.", inputSchema: moveSchema },
+    async ({ uids, folder }) => moveMessages(uids, folder, "\\Archive"),
+  );
+
+  server.registerTool(
+    "mail_trash",
+    {
+      description: "Move messages to Trash. There is deliberately no permanent-delete tool.",
+      inputSchema: moveSchema,
+    },
+    async ({ uids, folder }) => moveMessages(uids, folder, "\\Trash"),
+  );
+
+  server.registerTool(
+    "mail_mark",
+    {
+      description: "Set or clear read/flagged state on messages.",
+      inputSchema: {
+        ...moveSchema,
+        seen: z.boolean().optional(),
+        flagged: z.boolean().optional(),
+      },
+    },
+    async ({ uids, folder, seen, flagged }) =>
+      withImap(async (client) => {
+        const path = await resolveFolder(client, folder);
+        const lock = await client.getMailboxLock(path);
+        try {
+          const range = uids.join(",");
+          if (seen !== undefined) {
+            if (seen) await client.messageFlagsAdd(range, ["\\Seen"], { uid: true });
+            else await client.messageFlagsRemove(range, ["\\Seen"], { uid: true });
+          }
+          if (flagged !== undefined) {
+            if (flagged) await client.messageFlagsAdd(range, ["\\Flagged"], { uid: true });
+            else await client.messageFlagsRemove(range, ["\\Flagged"], { uid: true });
+          }
+          return text(`Updated ${uids.length} message(s) in ${path}.`);
+        } finally {
+          lock.release();
+        }
+      }),
+  );
+
+  const composeSchema = {
+    to: z.array(z.string()).min(1),
+    cc: z.array(z.string()).default([]),
+    subject: z.string(),
+    body: z.string().describe("Plain-text body"),
+    in_reply_to: z.string().optional().describe("Message-ID being replied to, for threading"),
+  };
+
+  server.registerTool(
+    "mail_send",
+    {
+      description:
+        "Send an email from the iCloud account. Pass idempotency_key (any unique string) so a retried call cannot send twice.",
+      inputSchema: { ...composeSchema, idempotency_key: z.string().optional() },
+    },
+    async ({ to, cc, subject, body, in_reply_to, idempotency_key }) =>
+      text(
+        await idempotent(idempotency_key, async () => {
+          const info = await smtpTransport().sendMail({
+            from: cfg.fromAddress,
+            to,
+            cc: cc.length ? cc : undefined,
+            subject,
+            text: body,
+            inReplyTo: in_reply_to,
+            references: in_reply_to,
+          });
+          // Keep a copy in Sent, like Mail.app does.
+          await withImap(async (client) => {
+            const sent = await resolveFolder(client, "\\Sent");
+            const raw = [
+              `From: ${cfg.fromAddress}`,
+              `To: ${to.join(", ")}`,
+              cc.length ? `Cc: ${cc.join(", ")}` : "",
+              `Subject: ${subject}`,
+              `Date: ${new Date().toUTCString()}`,
+              `Message-ID: ${info.messageId}`,
+              "Content-Type: text/plain; charset=utf-8",
+              "",
+              body,
+            ]
+              .filter(Boolean)
+              .join("\r\n");
+            await client.append(sent, raw, ["\\Seen"]);
+          }).catch(() => undefined);
+          return `Sent to ${to.join(", ")} (message-id ${info.messageId}).`;
+        }),
+      ),
+  );
+
+  server.registerTool(
+    "mail_draft_create",
+    {
+      description: "Save a draft in the Drafts folder without sending.",
+      inputSchema: composeSchema,
+    },
+    async ({ to, cc, subject, body, in_reply_to }) =>
+      withImap(async (client) => {
+        const drafts = await resolveFolder(client, "\\Drafts");
+        const raw = [
+          `From: ${cfg.fromAddress}`,
+          `To: ${to.join(", ")}`,
+          cc.length ? `Cc: ${cc.join(", ")}` : "",
+          `Subject: ${subject}`,
+          `Date: ${new Date().toUTCString()}`,
+          in_reply_to ? `In-Reply-To: ${in_reply_to}` : "",
+          "Content-Type: text/plain; charset=utf-8",
+          "",
+          body,
+        ]
+          .filter(Boolean)
+          .join("\r\n");
+        await client.append(drafts, raw, ["\\Draft"]);
+        return text(`Draft saved in ${drafts}.`);
+      }),
+  );
+
+  // ----- Calendar: read -----
+
+  server.registerTool(
+    "calendar_list",
+    { description: "List calendars (name, URL, colour, read-only flag)." },
+    async () => {
+      const calendars = await getCalendars();
+      return text(
+        calendars.map((c) => ({
+          name: c.displayName,
+          url: c.url,
+          color: (c as any).calendarColor ?? null,
+          readOnly: (c as any).readOnly ?? false,
+        })),
+      );
+    },
+  );
+
+  server.registerTool(
+    "calendar_events",
+    {
+      description:
+        "List events overlapping a time window across all calendars (or one named calendar). Recurring events are expanded into occurrences. Times are ISO 8601.",
+      inputSchema: {
+        start: z.string().describe("ISO 8601 window start"),
+        end: z.string().describe("ISO 8601 window end"),
+        calendar: z.string().optional().describe("Calendar name; omit for all"),
+      },
+    },
+    async ({ start, end, calendar }) => {
+      const windowStart = new Date(start);
+      const windowEnd = new Date(end);
+      const client = await davClient();
+      const calendars = calendar ? [await findCalendar(calendar)] : await getCalendars();
+      const events: CalEvent[] = [];
+      for (const cal of calendars) {
+        // Widen the CalDAV query so recurring series that started earlier are
+        // returned; occurrences are filtered precisely below.
+        const queryStart = new Date(windowStart.getTime() - 366 * 24 * 3600 * 1000);
+        const objects = await client.fetchCalendarObjects({
+          calendar: cal,
+          timeRange: {
+            start: queryStart.toISOString(),
+            end: windowEnd.toISOString(),
+          },
+        });
+        for (const obj of objects) {
+          if (!obj.data) continue;
+          const props = parseIcs(obj.data);
+          const get = (name: string) => props.get(name)?.[0]?.value;
+          const dtstart = get("DTSTART");
+          if (!dtstart) continue;
+          const { date: evStart, allDay } = parseIcsDate(dtstart);
+          const dtend = get("DTEND");
+          const evEnd = dtend
+            ? parseIcsDate(dtend).date
+            : new Date(evStart.getTime() + (allDay ? 24 * 3600 * 1000 : 3600 * 1000));
+          const rrule = get("RRULE");
+          for (const occ of expandOccurrences(evStart, evEnd, rrule, windowStart, windowEnd)) {
+            events.push({
+              uid: get("UID") ?? "",
+              calendar: String(cal.displayName ?? ""),
+              title: unescapeIcsText(get("SUMMARY") ?? ""),
+              start: occ.start.toISOString(),
+              end: occ.end.toISOString(),
+              allDay,
+              location: get("LOCATION") ? unescapeIcsText(get("LOCATION")!) : undefined,
+              notes: get("DESCRIPTION") ? unescapeIcsText(get("DESCRIPTION")!) : undefined,
+              attendees: (props.get("ATTENDEE") ?? []).map((a) =>
+                a.value.replace(/^mailto:/i, ""),
+              ),
+              recurring: Boolean(rrule),
+              url: obj.url,
+            });
+          }
+        }
+      }
+      events.sort((a, b) => a.start.localeCompare(b.start));
+      return text(events);
+    },
+  );
+
+  // ----- Calendar: write -----
+
+  function buildIcs(fields: {
+    uid: string;
+    title: string;
+    start: Date;
+    end: Date;
+    allDay: boolean;
+    location?: string;
+    notes?: string;
+    attendees: string[];
+    rrule?: string;
+  }): string {
+    const lines = [
+      "BEGIN:VCALENDAR",
+      "VERSION:2.0",
+      "PRODID:-//icloud-mcp-ha//EN",
+      "BEGIN:VEVENT",
+      `UID:${fields.uid}`,
+      `DTSTAMP:${formatIcsUtc(new Date())}`,
+    ];
+    if (fields.allDay) {
+      const day = (d: Date) => d.toISOString().slice(0, 10).replace(/-/g, "");
+      lines.push(`DTSTART;VALUE=DATE:${day(fields.start)}`);
+      lines.push(`DTEND;VALUE=DATE:${day(fields.end)}`);
+    } else {
+      lines.push(`DTSTART:${formatIcsUtc(fields.start)}`);
+      lines.push(`DTEND:${formatIcsUtc(fields.end)}`);
+    }
+    lines.push(`SUMMARY:${escapeIcsText(fields.title)}`);
+    if (fields.location) lines.push(`LOCATION:${escapeIcsText(fields.location)}`);
+    if (fields.notes) lines.push(`DESCRIPTION:${escapeIcsText(fields.notes)}`);
+    if (fields.rrule) lines.push(`RRULE:${fields.rrule}`);
+    if (fields.attendees.length) {
+      lines.push(`ORGANIZER:mailto:${cfg.fromAddress}`);
+      for (const a of fields.attendees) {
+        lines.push(`ATTENDEE;ROLE=REQ-PARTICIPANT;RSVP=TRUE:mailto:${a}`);
+      }
+    }
+    lines.push("END:VEVENT", "END:VCALENDAR");
+    return lines.join("\r\n") + "\r\n";
+  }
+
+  server.registerTool(
+    "event_create",
+    {
+      description:
+        "Create a calendar event. Times ISO 8601 with offset (e.g. 2026-12-24T18:00:00+01:00). For all_day, start/end are dates and end is exclusive. Attendees receive an iCloud invitation. Pass idempotency_key so a retry cannot create duplicates.",
+      inputSchema: {
+        calendar: z.string().describe("Calendar name"),
+        title: z.string(),
+        start: z.string(),
+        end: z.string(),
+        all_day: z.boolean().default(false),
+        location: z.string().optional(),
+        notes: z.string().optional(),
+        attendees: z.array(z.string()).default([]),
+        rrule: z.string().optional().describe("e.g. FREQ=WEEKLY;BYDAY=MO"),
+        idempotency_key: z.string().optional(),
+      },
+    },
+    async (args) =>
+      text(
+        await idempotent(args.idempotency_key, async () => {
+          const cal = await findCalendar(args.calendar);
+          const uid = `${randomUUID()}@icloud-mcp-ha`;
+          const client = await davClient();
+          await client.createCalendarObject({
+            calendar: cal,
+            filename: `${uid}.ics`,
+            iCalString: buildIcs({
+              uid,
+              title: args.title,
+              start: new Date(args.start),
+              end: new Date(args.end),
+              allDay: args.all_day,
+              location: args.location,
+              notes: args.notes,
+              attendees: args.attendees,
+              rrule: args.rrule,
+            }),
+          });
+          return JSON.stringify({ created: true, uid, calendar: cal.displayName });
+        }),
+      ),
+  );
+
+  server.registerTool(
+    "event_update",
+    {
+      description:
+        "Update an event by UID (from calendar_events). Only provided fields change; the whole series changes for recurring events.",
+      inputSchema: {
+        uid: z.string(),
+        calendar: z.string(),
+        title: z.string().optional(),
+        start: z.string().optional(),
+        end: z.string().optional(),
+        location: z.string().optional(),
+        notes: z.string().optional(),
+      },
+    },
+    async ({ uid, calendar, title, start, end, location, notes }) => {
+      const cal = await findCalendar(calendar);
+      const client = await davClient();
+      const objects = await client.fetchCalendarObjects({ calendar: cal });
+      const obj = objects.find((o) => o.data?.includes(`UID:${uid}`));
+      if (!obj?.data) throw new Error(`Event ${uid} not found in ${calendar}`);
+      const props = parseIcs(obj.data);
+      const get = (name: string) => props.get(name)?.[0]?.value;
+      const { date: oldStart, allDay } = parseIcsDate(get("DTSTART")!);
+      const oldEnd = get("DTEND")
+        ? parseIcsDate(get("DTEND")!).date
+        : new Date(oldStart.getTime() + 3600 * 1000);
+      await client.updateCalendarObject({
+        calendarObject: {
+          url: obj.url,
+          etag: obj.etag,
+          data: buildIcs({
+            uid,
+            title: title ?? unescapeIcsText(get("SUMMARY") ?? ""),
+            start: start ? new Date(start) : oldStart,
+            end: end ? new Date(end) : oldEnd,
+            allDay,
+            location: location ?? (get("LOCATION") ? unescapeIcsText(get("LOCATION")!) : undefined),
+            notes: notes ?? (get("DESCRIPTION") ? unescapeIcsText(get("DESCRIPTION")!) : undefined),
+            attendees: (props.get("ATTENDEE") ?? []).map((a) =>
+              a.value.replace(/^mailto:/i, ""),
+            ),
+            rrule: get("RRULE"),
+          }),
+        },
+      });
+      return text(`Updated event ${uid}.`);
+    },
+  );
+
+  server.registerTool(
+    "event_delete",
+    {
+      description: "Delete an event by UID (whole series for recurring events).",
+      inputSchema: { uid: z.string(), calendar: z.string() },
+    },
+    async ({ uid, calendar }) => {
+      const cal = await findCalendar(calendar);
+      const client = await davClient();
+      const objects = await client.fetchCalendarObjects({ calendar: cal });
+      const obj = objects.find((o) => o.data?.includes(`UID:${uid}`));
+      if (!obj) throw new Error(`Event ${uid} not found in ${calendar}`);
+      await client.deleteCalendarObject({ calendarObject: { url: obj.url, etag: obj.etag } });
+      return text(`Deleted event ${uid}.`);
+    },
+  );
+
+  return server;
+}
+
+// ---------------------------------------------------------------------------
+// HTTP layer: bearer auth + stateless streamable HTTP
+// ---------------------------------------------------------------------------
+
+function bearerOk(header: string | undefined): boolean {
+  if (!header?.startsWith("Bearer ")) return false;
+  const presented = createHash("sha256").update(header.slice(7)).digest();
+  const expected = createHash("sha256").update(cfg.bearerKey).digest();
+  return timingSafeEqual(presented, expected);
+}
+
+const app = express();
+app.use(express.json({ limit: "4mb" }));
+
+app.get("/health", (_req, res) => {
+  res.json({ ok: true, service: "icloud-mcp-ha" });
+});
+
+app.post("/mcp", async (req, res) => {
+  if (!bearerOk(req.header("authorization"))) {
+    res.status(401).json({
+      jsonrpc: "2.0",
+      error: { code: -32001, message: "Unauthorized" },
+      id: null,
+    });
+    return;
+  }
+  const server = buildServer();
+  const transport = new StreamableHTTPServerTransport({
+    sessionIdGenerator: undefined,
+    enableJsonResponse: true,
+  });
+  res.on("close", () => {
+    transport.close().catch(() => undefined);
+    server.close().catch(() => undefined);
+  });
+  try {
+    await server.connect(transport);
+    await transport.handleRequest(req, res, req.body);
+  } catch (err) {
+    console.error("MCP request failed:", err instanceof Error ? err.message : err);
+    if (!res.headersSent) {
+      res.status(500).json({
+        jsonrpc: "2.0",
+        error: { code: -32603, message: "Internal server error" },
+        id: null,
+      });
+    }
+  }
+});
+
+// Stateless server: no server-initiated streams, no sessions to delete.
+const methodNotAllowed = (_req: express.Request, res: express.Response) => {
+  res.status(405).json({
+    jsonrpc: "2.0",
+    error: { code: -32000, message: "Method not allowed" },
+    id: null,
+  });
+};
+app.get("/mcp", methodNotAllowed);
+app.delete("/mcp", methodNotAllowed);
+
+app.listen(cfg.port, "0.0.0.0", () => {
+  console.log(`icloud-mcp-ha listening on :${cfg.port} (POST /mcp, bearer auth)`);
+});
