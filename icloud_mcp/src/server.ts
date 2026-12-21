@@ -28,6 +28,7 @@ interface Config {
   bearerKey: string;
   fromAddress: string;
   mailUser: string;
+  timezone: string;
   port: number;
 }
 
@@ -43,6 +44,7 @@ function loadConfig(): Config {
     bearerKey: get("BEARER_KEY", "bearer_key"),
     fromAddress: get("FROM_ADDRESS", "from_address"),
     mailUser: get("MAIL_USER", "mail_user"),
+    timezone: get("TIMEZONE", "timezone") || "Europe/Madrid",
     port: Number(process.env.PORT || 8765),
   };
   if (!cfg.fromAddress) cfg.fromAddress = cfg.appleId;
@@ -244,9 +246,43 @@ function escapeIcsText(value: string): string {
     .replace(/;/g, "\\;");
 }
 
-/** Parse an iCalendar date/date-time value to a Date. TZID params are passed
- *  through in the raw value; floating times are treated as local. */
-function parseIcsDate(value: string): { date: Date; allDay: boolean } {
+/** Offset (ms) of a timezone at an instant, via Intl. */
+function tzOffsetMs(timeZone: string, date: Date): number {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone, hourCycle: "h23",
+    year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit",
+  }).formatToParts(date);
+  const v: Record<string, number> = {};
+  for (const part of parts) if (part.type !== "literal") v[part.type] = +part.value;
+  const asUtc = Date.UTC(v.year, v.month - 1, v.day, v.hour % 24, v.minute, v.second);
+  return asUtc - Math.floor(date.getTime() / 1000) * 1000;
+}
+
+/** Wall-clock time in a timezone -> instant. */
+function zonedToUtc(timeZone: string, y: number, mo: number, d: number, h: number, mi: number, sec: number): Date {
+  const guess = Date.UTC(y, mo - 1, d, h, mi, sec);
+  let utc = guess - tzOffsetMs(timeZone, new Date(guess));
+  utc = guess - tzOffsetMs(timeZone, new Date(utc));
+  return new Date(utc);
+}
+
+/** Instant -> iCalendar local date-time string in a timezone. */
+function formatIcsLocal(date: Date, timeZone: string): string {
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone, hourCycle: "h23",
+    year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit",
+  }).formatToParts(date);
+  const v: Record<string, string> = {};
+  for (const part of parts) if (part.type !== "literal") v[part.type] = part.value;
+  const hour = v.hour === "24" ? "00" : v.hour;
+  return `${v.year}${v.month}${v.day}T${hour}${v.minute}${v.second}`;
+}
+
+/** Parse an iCalendar date/date-time value to a Date. TZID params are
+ *  honoured; floating times are treated as cfg.timezone wall time. */
+function parseIcsDate(value: string, params = ""): { date: Date; allDay: boolean } {
   const v = value.trim();
   if (/^\d{8}$/.test(v)) {
     return {
@@ -257,14 +293,41 @@ function parseIcsDate(value: string): { date: Date; allDay: boolean } {
   const m = v.match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(Z)?$/);
   if (!m) return { date: new Date(v), allDay: false };
   const [, y, mo, d, h, mi, s, z] = m;
+  const tzid = params.match(/TZID=([^;:]+)/i)?.[1]?.replace(/^"|"$/g, "");
   const date = z
     ? new Date(Date.UTC(+y, +mo - 1, +d, +h, +mi, +s))
-    : new Date(+y, +mo - 1, +d, +h, +mi, +s);
+    : zonedToUtc(tzid || cfg.timezone, +y, +mo, +d, +h, +mi, +s);
   return { date, allDay: false };
 }
 
 function formatIcsUtc(date: Date): string {
   return date.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "");
+}
+
+/** Minimal VTIMEZONE so clients show the event in local time, not GMT.
+ *  Europe/Madrid rules are spelled out; other zones rely on the TZID alone,
+ *  which iCloud/Apple Calendar resolves from its own tz database. */
+function vtimezoneLines(timeZone: string): string[] {
+  if (timeZone !== "Europe/Madrid") return [];
+  return [
+    "BEGIN:VTIMEZONE",
+    "TZID:Europe/Madrid",
+    "BEGIN:DAYLIGHT",
+    "DTSTART:19700329T020000",
+    "RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU",
+    "TZOFFSETFROM:+0100",
+    "TZOFFSETTO:+0200",
+    "TZNAME:CEST",
+    "END:DAYLIGHT",
+    "BEGIN:STANDARD",
+    "DTSTART:19701025T030000",
+    "RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU",
+    "TZOFFSETFROM:+0200",
+    "TZOFFSETTO:+0100",
+    "TZNAME:CET",
+    "END:STANDARD",
+    "END:VTIMEZONE",
+  ];
 }
 
 interface CalEvent {
@@ -675,10 +738,10 @@ function buildServer(): McpServer {
           const get = (name: string) => props.get(name)?.[0]?.value;
           const dtstart = get("DTSTART");
           if (!dtstart) continue;
-          const { date: evStart, allDay } = parseIcsDate(dtstart);
+          const { date: evStart, allDay } = parseIcsDate(dtstart, props.get("DTSTART")?.[0]?.params);
           const dtend = get("DTEND");
           const evEnd = dtend
-            ? parseIcsDate(dtend).date
+            ? parseIcsDate(dtend, props.get("DTEND")?.[0]?.params).date
             : new Date(evStart.getTime() + (allDay ? 24 * 3600 * 1000 : 3600 * 1000));
           const rrule = get("RRULE");
           for (const occ of expandOccurrences(evStart, evEnd, rrule, windowStart, windowEnd)) {
@@ -722,6 +785,7 @@ function buildServer(): McpServer {
       "BEGIN:VCALENDAR",
       "VERSION:2.0",
       "PRODID:-//icloud-mcp-ha//EN",
+      ...vtimezoneLines(cfg.timezone),
       "BEGIN:VEVENT",
       `UID:${fields.uid}`,
       `DTSTAMP:${formatIcsUtc(new Date())}`,
@@ -731,8 +795,8 @@ function buildServer(): McpServer {
       lines.push(`DTSTART;VALUE=DATE:${day(fields.start)}`);
       lines.push(`DTEND;VALUE=DATE:${day(fields.end)}`);
     } else {
-      lines.push(`DTSTART:${formatIcsUtc(fields.start)}`);
-      lines.push(`DTEND:${formatIcsUtc(fields.end)}`);
+      lines.push(`DTSTART;TZID=${cfg.timezone}:${formatIcsLocal(fields.start, cfg.timezone)}`);
+      lines.push(`DTEND;TZID=${cfg.timezone}:${formatIcsLocal(fields.end, cfg.timezone)}`);
     }
     lines.push(`SUMMARY:${escapeIcsText(fields.title)}`);
     if (fields.location) lines.push(`LOCATION:${escapeIcsText(fields.location)}`);
@@ -815,9 +879,9 @@ function buildServer(): McpServer {
       if (!obj?.data) throw new Error(`Event ${uid} not found in ${calendar}`);
       const props = parseIcs(obj.data);
       const get = (name: string) => props.get(name)?.[0]?.value;
-      const { date: oldStart, allDay } = parseIcsDate(get("DTSTART")!);
+      const { date: oldStart, allDay } = parseIcsDate(get("DTSTART")!, props.get("DTSTART")?.[0]?.params);
       const oldEnd = get("DTEND")
-        ? parseIcsDate(get("DTEND")!).date
+        ? parseIcsDate(get("DTEND")!, props.get("DTEND")?.[0]?.params).date
         : new Date(oldStart.getTime() + 3600 * 1000);
       await client.updateCalendarObject({
         calendarObject: {

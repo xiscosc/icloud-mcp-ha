@@ -1,6 +1,6 @@
 name: iCloud MCP
 slug: icloud_mcp
-version: "0.1.1"
+version: "0.1.2"
 description: MCP server for iCloud Mail and Calendar (IMAP/SMTP/CalDAV), bearer-token protected
 url: https://github.com/xiscosc/icloud-mcp-ha
 arch:
@@ -19,9 +19,11 @@ options:
   bearer_key: ""
   from_address: ""
   mail_user: ""
+  timezone: "Europe/Madrid"
 schema:
   apple_id: str
   app_password: password
   bearer_key: password
   from_address: str?
   mail_user: str?
+  timezone: str?
