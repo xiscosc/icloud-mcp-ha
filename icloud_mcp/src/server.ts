@@ -27,6 +27,7 @@ interface Config {
   appPassword: string;
   bearerKey: string;
   fromAddress: string;
+  mailUser: string;
   port: number;
 }
 
@@ -41,9 +42,13 @@ function loadConfig(): Config {
     appPassword: get("APP_PASSWORD", "app_password"),
     bearerKey: get("BEARER_KEY", "bearer_key"),
     fromAddress: get("FROM_ADDRESS", "from_address"),
+    mailUser: get("MAIL_USER", "mail_user"),
     port: Number(process.env.PORT || 8765),
   };
   if (!cfg.fromAddress) cfg.fromAddress = cfg.appleId;
+  // CalDAV wants the Apple ID; IMAP/SMTP want the iCloud mail address when
+  // the Apple ID is a third-party email. mail_user overrides for mail only.
+  if (!cfg.mailUser) cfg.mailUser = cfg.appleId;
   for (const [name, value] of [
     ["apple_id", cfg.appleId],
     ["app_password", cfg.appPassword],
@@ -102,7 +107,7 @@ async function withImap<T>(fn: (client: ImapFlow) => Promise<T>): Promise<T> {
     host: "imap.mail.me.com",
     port: 993,
     secure: true,
-    auth: { user: cfg.appleId, pass: cfg.appPassword },
+    auth: { user: cfg.mailUser, pass: cfg.appPassword },
     logger: false,
   });
   await client.connect();
@@ -131,7 +136,7 @@ function smtpTransport() {
     port: 587,
     secure: false,
     requireTLS: true,
-    auth: { user: cfg.appleId, pass: cfg.appPassword },
+    auth: { user: cfg.mailUser, pass: cfg.appPassword },
   });
 }
 
