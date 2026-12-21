@@ -938,7 +938,24 @@ app.get("/health", (_req, res) => {
   res.json({ ok: true, service: "icloud-mcp-ha" });
 });
 
+/** One log line per MCP call, visible in the HA app Log tab. Tool name and
+ *  outcome only — never arguments, mail content or credentials. */
+function logCall(req: express.Request, status: number, started: number): void {
+  const body = (req.body ?? {}) as { method?: string; params?: { name?: string } };
+  const what = body.method === "tools/call" && body.params?.name
+    ? `tools/call ${body.params.name}`
+    : body.method ?? "unknown";
+  const at = new Intl.DateTimeFormat("en-GB", {
+    timeZone: TIMEZONE, hourCycle: "h23",
+    year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit",
+  }).format(new Date());
+  console.log(`[${at}] ${what} -> ${status} (${Date.now() - started}ms) from ${req.ip}`);
+}
+
 app.post("/mcp", async (req, res) => {
+  const started = Date.now();
+  res.on("finish", () => logCall(req, res.statusCode, started));
   if (!bearerOk(req.header("authorization"))) {
     res.status(401).json({
       jsonrpc: "2.0",
