@@ -18,12 +18,8 @@ options:
   app_password: ""
   bearer_key: ""
   from_address: ""
-  mail_user: ""
-  timezone: "Europe/Madrid"
 schema:
   apple_id: str
   app_password: password
   bearer_key: password
   from_address: str?
-  mail_user: str?
-  timezone: str?

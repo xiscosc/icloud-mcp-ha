@@ -27,8 +27,6 @@ interface Config {
   appPassword: string;
   bearerKey: string;
   fromAddress: string;
-  mailUser: string;
-  timezone: string;
   port: number;
 }
 
@@ -43,14 +41,9 @@ function loadConfig(): Config {
     appPassword: get("APP_PASSWORD", "app_password"),
     bearerKey: get("BEARER_KEY", "bearer_key"),
     fromAddress: get("FROM_ADDRESS", "from_address"),
-    mailUser: get("MAIL_USER", "mail_user"),
-    timezone: get("TIMEZONE", "timezone") || "Europe/Madrid",
     port: Number(process.env.PORT || 8765),
   };
   if (!cfg.fromAddress) cfg.fromAddress = cfg.appleId;
-  // CalDAV wants the Apple ID; IMAP/SMTP want the iCloud mail address when
-  // the Apple ID is a third-party email. mail_user overrides for mail only.
-  if (!cfg.mailUser) cfg.mailUser = cfg.appleId;
   for (const [name, value] of [
     ["apple_id", cfg.appleId],
     ["app_password", cfg.appPassword],
@@ -65,6 +58,7 @@ function loadConfig(): Config {
 }
 
 const cfg = loadConfig();
+const TIMEZONE = "Europe/Madrid";
 
 // ---------------------------------------------------------------------------
 // Idempotency: remember completed send/create calls so a retry after a
@@ -109,7 +103,7 @@ async function withImap<T>(fn: (client: ImapFlow) => Promise<T>): Promise<T> {
     host: "imap.mail.me.com",
     port: 993,
     secure: true,
-    auth: { user: cfg.mailUser, pass: cfg.appPassword },
+    auth: { user: cfg.appleId, pass: cfg.appPassword },
     logger: false,
   });
   await client.connect();
@@ -138,7 +132,7 @@ function smtpTransport() {
     port: 587,
     secure: false,
     requireTLS: true,
-    auth: { user: cfg.mailUser, pass: cfg.appPassword },
+    auth: { user: cfg.appleId, pass: cfg.appPassword },
   });
 }
 
@@ -281,7 +275,7 @@ function formatIcsLocal(date: Date, timeZone: string): string {
 }
 
 /** Parse an iCalendar date/date-time value to a Date. TZID params are
- *  honoured; floating times are treated as cfg.timezone wall time. */
+ *  honoured; floating times are treated as TIMEZONE wall time. */
 function parseIcsDate(value: string, params = ""): { date: Date; allDay: boolean } {
   const v = value.trim();
   if (/^\d{8}$/.test(v)) {
@@ -296,7 +290,7 @@ function parseIcsDate(value: string, params = ""): { date: Date; allDay: boolean
   const tzid = params.match(/TZID=([^;:]+)/i)?.[1]?.replace(/^"|"$/g, "");
   const date = z
     ? new Date(Date.UTC(+y, +mo - 1, +d, +h, +mi, +s))
-    : zonedToUtc(tzid || cfg.timezone, +y, +mo, +d, +h, +mi, +s);
+    : zonedToUtc(tzid || TIMEZONE, +y, +mo, +d, +h, +mi, +s);
   return { date, allDay: false };
 }
 
@@ -785,7 +779,7 @@ function buildServer(): McpServer {
       "BEGIN:VCALENDAR",
       "VERSION:2.0",
       "PRODID:-//icloud-mcp-ha//EN",
-      ...vtimezoneLines(cfg.timezone),
+      ...vtimezoneLines(TIMEZONE),
       "BEGIN:VEVENT",
       `UID:${fields.uid}`,
       `DTSTAMP:${formatIcsUtc(new Date())}`,
@@ -795,8 +789,8 @@ function buildServer(): McpServer {
       lines.push(`DTSTART;VALUE=DATE:${day(fields.start)}`);
       lines.push(`DTEND;VALUE=DATE:${day(fields.end)}`);
     } else {
-      lines.push(`DTSTART;TZID=${cfg.timezone}:${formatIcsLocal(fields.start, cfg.timezone)}`);
-      lines.push(`DTEND;TZID=${cfg.timezone}:${formatIcsLocal(fields.end, cfg.timezone)}`);
+      lines.push(`DTSTART;TZID=${TIMEZONE}:${formatIcsLocal(fields.start, TIMEZONE)}`);
+      lines.push(`DTEND;TZID=${TIMEZONE}:${formatIcsLocal(fields.end, TIMEZONE)}`);
     }
     lines.push(`SUMMARY:${escapeIcsText(fields.title)}`);
     if (fields.location) lines.push(`LOCATION:${escapeIcsText(fields.location)}`);
