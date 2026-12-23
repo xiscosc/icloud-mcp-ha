@@ -12,8 +12,9 @@ Mail: `mail_folders`, `mail_search`, `mail_get`, `mail_move`,
 `mail_archive`, `mail_trash`, `mail_mark`, `mail_send`,
 `mail_draft_create`. There is deliberately no permanent-delete tool.
 
-Calendar: `calendar_list`, `calendar_events` (recurring events expanded),
-`event_create`, `event_update`, `event_delete`.
+Calendar: `calendar_list`, `calendar_events` (recurring events expanded,
+including moved/edited occurrences), `event_create`, `event_update`,
+`event_delete`, `event_delete_occurrence`, `event_update_occurrence`.
 
 `mail_send` and `event_create` accept an `idempotency_key` so a retried
 call cannot send or create twice.
