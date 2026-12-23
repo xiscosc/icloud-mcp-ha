@@ -269,6 +269,49 @@ function extraVeventBlocks(ics: string): string[] {
   return blocks;
 }
 
+/** All VEVENT blocks as unfolded line arrays (master first, then exceptions). */
+function veventBlocks(ics: string): string[][] {
+  const blocks: string[][] = [];
+  let current: string[] | null = null;
+  for (const line of icsLines(ics)) {
+    if (line === "BEGIN:VEVENT") current = [];
+    else if (line === "END:VEVENT") {
+      if (current) blocks.push(current);
+      current = null;
+    } else if (current) current.push(line);
+  }
+  return blocks;
+}
+
+/** Properties of one VEVENT block (subcomponent lines included by name). */
+function blockProps(lines: string[]): Map<string, { params: string; value: string }[]> {
+  const props = new Map<string, { params: string; value: string }[]>();
+  let depth = 0;
+  for (const line of lines) {
+    const name = propName(line);
+    if (name === "BEGIN") { depth++; continue; }
+    if (name === "END") { depth--; continue; }
+    if (depth > 0) continue;
+    const colon = line.indexOf(":");
+    if (colon < 0) continue;
+    const [, ...params] = line.slice(0, colon).split(";");
+    const list = props.get(name) ?? [];
+    list.push({ params: params.join(";"), value: line.slice(colon + 1) });
+    props.set(name, list);
+  }
+  return props;
+}
+
+/** Recurrence-exception blocks: RECURRENCE-ID instant -> block lines. */
+function exceptionBlocks(ics: string): Map<number, string[]> {
+  const out = new Map<number, string[]>();
+  for (const block of veventBlocks(ics).slice(1)) {
+    const rid = blockProps(block).get("RECURRENCE-ID")?.[0];
+    if (rid) out.set(parseIcsDate(rid.value, rid.params).date.getTime(), block);
+  }
+  return out;
+}
+
 /** Properties event_update does not manage, preserved verbatim on rebuild:
  *  EXDATE, VALARM and any other unparsed property. Lines inside a
  *  subcomponent are always kept; SEQUENCE is bumped. */
@@ -416,6 +459,8 @@ interface CalEvent {
   notes?: string;
   attendees: string[];
   recurring: boolean;
+  exception?: boolean;
+  recurrence_id?: string;
   url: string;
 }
 
@@ -497,7 +542,7 @@ const text = (value: unknown) => ({
 });
 
 function buildServer(): McpServer {
-  const server = new McpServer({ name: "icloud-mcp-ha", version: "0.1.3" });
+  const server = new McpServer({ name: "icloud-mcp-ha", version: "0.1.4" });
 
   // ----- Mail: read -----
 
@@ -821,21 +866,48 @@ function buildServer(): McpServer {
             ? parseIcsDate(dtend, props.get("DTEND")?.[0]?.params).date
             : new Date(evStart.getTime() + (allDay ? 24 * 3600 * 1000 : 3600 * 1000));
           const rrule = get("RRULE");
-          for (const occ of expandOccurrences(evStart, evEnd, rrule, windowStart, windowEnd, exdateInstants(obj.data))) {
+          const exceptions = exceptionBlocks(obj.data);
+          const suppressed = new Set([...exdateInstants(obj.data), ...exceptions.keys()]);
+          const base = {
+            uid: get("UID") ?? "",
+            calendar: String(cal.displayName ?? ""),
+            title: unescapeIcsText(get("SUMMARY") ?? ""),
+            allDay,
+            location: get("LOCATION") ? unescapeIcsText(get("LOCATION")!) : undefined,
+            notes: get("DESCRIPTION") ? unescapeIcsText(get("DESCRIPTION")!) : undefined,
+            attendees: (props.get("ATTENDEE") ?? []).map((a) =>
+              a.value.replace(/^mailto:/i, ""),
+            ),
+            recurring: Boolean(rrule),
+            url: obj.url,
+          };
+          for (const occ of expandOccurrences(evStart, evEnd, rrule, windowStart, windowEnd, suppressed)) {
+            events.push({ ...base, start: occ.start.toISOString(), end: occ.end.toISOString() });
+          }
+          // Moved/edited occurrences live in exception VEVENT blocks with a
+          // RECURRENCE-ID naming the original occurrence they replace.
+          for (const [ridMs, block] of exceptions) {
+            const blk = block!;
+      const ep = blockProps(blk);
+            const eget = (name: string) => ep.get(name)?.[0]?.value;
+            if ((eget("STATUS") ?? "").toUpperCase() === "CANCELLED") continue;
+            const eStartRaw = eget("DTSTART");
+            if (!eStartRaw) continue;
+            const eStart = parseIcsDate(eStartRaw, ep.get("DTSTART")?.[0]?.params).date;
+            const eEnd = eget("DTEND")
+              ? parseIcsDate(eget("DTEND")!, ep.get("DTEND")?.[0]?.params).date
+              : new Date(eStart.getTime() + (evEnd.getTime() - evStart.getTime()));
+            if (eStart >= windowEnd || eEnd <= windowStart) continue;
             events.push({
-              uid: get("UID") ?? "",
-              calendar: String(cal.displayName ?? ""),
-              title: unescapeIcsText(get("SUMMARY") ?? ""),
-              start: occ.start.toISOString(),
-              end: occ.end.toISOString(),
-              allDay,
-              location: get("LOCATION") ? unescapeIcsText(get("LOCATION")!) : undefined,
-              notes: get("DESCRIPTION") ? unescapeIcsText(get("DESCRIPTION")!) : undefined,
-              attendees: (props.get("ATTENDEE") ?? []).map((a) =>
-                a.value.replace(/^mailto:/i, ""),
-              ),
-              recurring: Boolean(rrule),
-              url: obj.url,
+              ...base,
+              title: eget("SUMMARY") ? unescapeIcsText(eget("SUMMARY")!) : base.title,
+              start: eStart.toISOString(),
+              end: eEnd.toISOString(),
+              location: eget("LOCATION") ? unescapeIcsText(eget("LOCATION")!) : base.location,
+              notes: eget("DESCRIPTION") ? unescapeIcsText(eget("DESCRIPTION")!) : base.notes,
+              recurring: true,
+              exception: true,
+              recurrence_id: new Date(ridMs).toISOString(),
             });
           }
         }
@@ -1045,6 +1117,41 @@ function buildServer(): McpServer {
       if (exdateInstants(obj.data).has(target)) {
         return text(`Occurrence ${occurrence_start} of ${uid} was already deleted.`);
       }
+      // A moved/edited occurrence lives in an exception block: deleting it
+      // removes that block and EXDATEs the original occurrence it replaced.
+      const exceptions = exceptionBlocks(obj.data);
+      for (const [ridMs, block] of exceptions) {
+        const blk = block!;
+      const ep = blockProps(blk);
+        const eStartRaw = ep.get("DTSTART")?.[0];
+        if (!eStartRaw) continue;
+        const eStart = parseIcsDate(eStartRaw.value, eStartRaw.params).date.getTime();
+        if (eStart !== target && ridMs !== target) continue;
+        const tzid0 = dtstartParams.match(/TZID=([^;:]+)/i)?.[1]?.replace(/^"|"$/g, "");
+        const exLine = allDay
+          ? `EXDATE;VALUE=DATE:${new Date(ridMs).toISOString().slice(0, 10).replace(/-/g, "")}`
+          : tzid0
+            ? `EXDATE;TZID=${tzid0}:${formatIcsLocal(new Date(ridMs), tzid0)}`
+            : `EXDATE:${formatIcsUtc(new Date(ridMs))}`;
+        const kept = veventBlocks(obj.data).filter((b) => b !== block);
+        const head = icsLines(obj.data).slice(0, icsLines(obj.data).indexOf("BEGIN:VEVENT"));
+        const master = [...kept[0]];
+        if (!exdateInstants(obj.data).has(ridMs)) master.push(exLine);
+        const seqI = master.findIndex((l) => propName(l) === "SEQUENCE");
+        if (seqI >= 0) master[seqI] = `SEQUENCE:${(Number(master[seqI].slice(master[seqI].indexOf(":") + 1)) || 0) + 1}`;
+        const stampI = master.findIndex((l) => propName(l) === "DTSTAMP");
+        if (stampI >= 0) master[stampI] = `DTSTAMP:${formatIcsUtc(new Date())}`;
+        const rebuilt = [
+          ...head,
+          "BEGIN:VEVENT", ...master, "END:VEVENT",
+          ...kept.slice(1).flatMap((b) => ["BEGIN:VEVENT", ...b, "END:VEVENT"]),
+          "END:VCALENDAR",
+        ];
+        await client.updateCalendarObject({
+          calendarObject: { url: obj.url, etag: obj.etag, data: rebuilt.join("\r\n") + "\r\n" },
+        });
+        return text(`Deleted occurrence ${occurrence_start} of ${uid}; series otherwise unchanged.`);
+      }
       const dayMs = 24 * 3600 * 1000;
       const matches = expandOccurrences(
         evStart, evEnd, rrule,
@@ -1081,6 +1188,109 @@ function buildServer(): McpServer {
         calendarObject: { url: obj.url, etag: obj.etag, data: lines.join("\r\n") + "\r\n" },
       });
       return text(`Deleted occurrence ${occurrence_start} of ${uid}; series otherwise unchanged.`);
+    },
+  );
+
+  server.registerTool(
+    "event_update_occurrence",
+    {
+      description:
+        "Update a single occurrence of a recurring event by UID, leaving the rest of the series intact. occurrence_start is the occurrence's current start as ISO 8601, as returned by calendar_events (for a moved occurrence, its moved start). Only provided fields change. Creates or edits a recurrence-exception block.",
+      inputSchema: {
+        uid: z.string(),
+        calendar: z.string(),
+        occurrence_start: z.string().describe("ISO 8601 start of the occurrence to update"),
+        title: z.string().optional(),
+        start: z.string().optional(),
+        end: z.string().optional(),
+        location: z.string().optional(),
+        notes: z.string().optional(),
+      },
+    },
+    async ({ uid, calendar, occurrence_start, title, start, end, location, notes }) => {
+      const cal = await findCalendar(calendar);
+      const client = await davClient();
+      const objects = await client.fetchCalendarObjects({ calendar: cal });
+      const obj = objects.find((o) => o.data?.includes(`UID:${uid}`));
+      if (!obj?.data) throw new Error(`Event ${uid} not found in ${calendar}`);
+      const props = parseIcs(obj.data);
+      const get = (name: string) => props.get(name)?.[0]?.value;
+      const rrule = get("RRULE");
+      if (!rrule) throw new Error(`Event ${uid} is not recurring; use event_update instead.`);
+      const dtstartParams = props.get("DTSTART")?.[0]?.params ?? "";
+      const { date: evStart, allDay } = parseIcsDate(get("DTSTART")!, dtstartParams);
+      const evEnd = get("DTEND")
+        ? parseIcsDate(get("DTEND")!, props.get("DTEND")?.[0]?.params).date
+        : new Date(evStart.getTime() + 3600 * 1000);
+      const occurrence = new Date(occurrence_start);
+      if (Number.isNaN(occurrence.getTime())) throw new Error(`Invalid occurrence_start: ${occurrence_start}`);
+      const target = occurrence.getTime();
+      const exceptions = exceptionBlocks(obj.data);
+      let ridMs: number | null = null;
+      let block: string[] | null = null;
+      for (const [rid, b] of exceptions) {
+        const eStartRaw = blockProps(b).get("DTSTART")?.[0];
+        if (eStartRaw && parseIcsDate(eStartRaw.value, eStartRaw.params).date.getTime() === target) {
+          ridMs = rid; block = b; break;
+        }
+      }
+      if (ridMs === null) {
+        const dayMs = 24 * 3600 * 1000;
+        const suppressed = new Set([...exdateInstants(obj.data), ...exceptions.keys()]);
+        const matches = expandOccurrences(evStart, evEnd, rrule, new Date(target - dayMs), new Date(target + dayMs), suppressed)
+          .some((o) => o.start.getTime() === target);
+        if (!matches) throw new Error(`${occurrence_start} is not an occurrence of ${uid}; check calendar_events for exact occurrence starts.`);
+        ridMs = target;
+        // Clone the master block minus series-only properties.
+        block = firstVeventLines(obj.data).filter((l) => !["RRULE", "EXDATE", "RECURRENCE-ID"].includes(propName(l)));
+      }
+      const tzid = dtstartParams.match(/TZID=([^;:]+)/i)?.[1]?.replace(/^"|"$/g, "");
+      const dateLine = (name: string, d: Date) => allDay
+        ? `${name};VALUE=DATE:${d.toISOString().slice(0, 10).replace(/-/g, "")}`
+        : tzid
+          ? `${name};TZID=${tzid}:${formatIcsLocal(d, tzid)}`
+          : `${name}:${formatIcsUtc(d)}`;
+      const setLine = (lines: string[], name: string, line: string | null) => {
+        const i = lines.findIndex((l) => propName(l) === name);
+        if (line === null) { if (i >= 0) lines.splice(i, 1); }
+        else if (i >= 0) lines[i] = line;
+        else lines.push(line);
+      };
+      const blk = block!;
+      const ep = blockProps(blk);
+      const oldStart = ep.get("DTSTART")?.[0]
+        ? parseIcsDate(ep.get("DTSTART")![0].value, ep.get("DTSTART")![0].params).date
+        : occurrence;
+      const oldEnd = ep.get("DTEND")?.[0]
+        ? parseIcsDate(ep.get("DTEND")![0].value, ep.get("DTEND")![0].params).date
+        : new Date(oldStart.getTime() + (evEnd.getTime() - evStart.getTime()));
+      setLine(blk, "RECURRENCE-ID", dateLine("RECURRENCE-ID", new Date(ridMs)));
+      setLine(blk, "DTSTART", dateLine("DTSTART", start ? new Date(start) : oldStart));
+      setLine(blk, "DTEND", dateLine("DTEND", end ? new Date(end) : oldEnd));
+      if (title !== undefined) setLine(blk, "SUMMARY", `SUMMARY:${escapeIcsText(title)}`);
+      if (location !== undefined) setLine(blk, "LOCATION", location ? `LOCATION:${escapeIcsText(location)}` : null);
+      if (notes !== undefined) setLine(blk, "DESCRIPTION", notes ? `DESCRIPTION:${escapeIcsText(notes)}` : null);
+      setLine(blk, "DTSTAMP", `DTSTAMP:${formatIcsUtc(new Date())}`);
+      const seqI = blk.findIndex((l) => propName(l) === "SEQUENCE");
+      if (seqI >= 0) blk[seqI] = `SEQUENCE:${(Number(blk[seqI].slice(blk[seqI].indexOf(":") + 1)) || 0) + 1}`;
+      else blk.push("SEQUENCE:1");
+      const blocks = veventBlocks(obj.data);
+      const others = blocks.slice(1).filter((b) => {
+        const rid = blockProps(b).get("RECURRENCE-ID")?.[0];
+        return !rid || parseIcsDate(rid.value, rid.params).date.getTime() !== ridMs;
+      });
+      const head = icsLines(obj.data).slice(0, icsLines(obj.data).indexOf("BEGIN:VEVENT"));
+      const rebuilt = [
+        ...head,
+        "BEGIN:VEVENT", ...blocks[0], "END:VEVENT",
+        ...others.flatMap((b) => ["BEGIN:VEVENT", ...b, "END:VEVENT"]),
+        "BEGIN:VEVENT", ...blk, "END:VEVENT",
+        "END:VCALENDAR",
+      ];
+      await client.updateCalendarObject({
+        calendarObject: { url: obj.url, etag: obj.etag, data: rebuilt.join("\r\n") + "\r\n" },
+      });
+      return text(`Updated occurrence ${occurrence_start} of ${uid}; series otherwise unchanged.`);
     },
   );
 
