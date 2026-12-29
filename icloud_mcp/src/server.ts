@@ -59,6 +59,8 @@ function loadConfig(): Config {
 
 const cfg = loadConfig();
 const TIMEZONE = "Europe/Madrid";
+const VERSION = "0.1.6";
+const STARTED_AT = new Date();
 
 // ---------------------------------------------------------------------------
 // Idempotency: remember completed send/create calls so a retry after a
@@ -562,7 +564,7 @@ const text = (value: unknown) => ({
 });
 
 function buildServer(): McpServer {
-  const server = new McpServer({ name: "icloud-mcp-ha", version: "0.1.5" });
+  const server = new McpServer({ name: "icloud-mcp-ha", version: VERSION });
 
   // ----- Mail: read -----
 
@@ -1399,5 +1401,13 @@ app.get("/mcp", methodNotAllowed);
 app.delete("/mcp", methodNotAllowed);
 
 app.listen(cfg.port, "0.0.0.0", () => {
-  console.log(`icloud-mcp-ha listening on :${cfg.port} (POST /mcp, bearer auth)`);
+  const local = new Intl.DateTimeFormat("en-GB", {
+    timeZone: TIMEZONE, hourCycle: "h23",
+    year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit",
+  }).format(STARTED_AT);
+  console.log(`icloud-mcp-ha v${VERSION} started ${local} (${TIMEZONE}) / ${STARTED_AT.toISOString()}`);
+  console.log(`  node ${process.version}, pid ${process.pid}, uptime ${process.uptime().toFixed(1)}s`);
+  console.log(`  listening on :${cfg.port} (POST /mcp, bearer auth), 16 tools`);
+  console.log(`  apple_id ${cfg.appleId}, from ${cfg.fromAddress || cfg.appleId}, timezone ${TIMEZONE}`);
 });
