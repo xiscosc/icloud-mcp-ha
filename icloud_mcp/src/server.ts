@@ -532,6 +532,26 @@ function expandOccurrences(
 // MCP tools
 // ---------------------------------------------------------------------------
 
+// HTML-only mail (no text/plain part) would otherwise read as an empty body.
+// Strip markup to readable text; keep link targets, they often carry the point.
+function htmlToText(html: string): string {
+  return html
+    .replace(/<(script|style)[\s\S]*?<\/\1>/gi, "")
+    .replace(/<a\s[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, "$2 ($1)")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(p|div|tr|li|h[1-6]|table)>/gi, "\n")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/[ \t]+/g, " ")
+    .replace(/\n\s*\n\s*\n+/g, "\n\n")
+    .trim();
+}
+
 const text = (value: unknown) => ({
   content: [
     {
@@ -542,7 +562,7 @@ const text = (value: unknown) => ({
 });
 
 function buildServer(): McpServer {
-  const server = new McpServer({ name: "icloud-mcp-ha", version: "0.1.4" });
+  const server = new McpServer({ name: "icloud-mcp-ha", version: "0.1.5" });
 
   // ----- Mail: read -----
 
@@ -642,7 +662,9 @@ function buildServer(): McpServer {
             subject: parsed.subject ?? "",
             date: parsed.date?.toISOString() ?? "",
             messageId: parsed.messageId ?? "",
-            text: parsed.text ?? "",
+            text:
+              parsed.text?.trim() ||
+              (typeof parsed.html === "string" ? htmlToText(parsed.html) : ""),
             attachments: parsed.attachments.map((a) => ({
               filename: a.filename ?? "",
               contentType: a.contentType,
